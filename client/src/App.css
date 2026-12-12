@@ -131,6 +131,22 @@ h1 {
   filter: brightness(1.1);
 }
 
+.result {
+  margin: 1.25rem 0 0;
+  padding: 0.75rem 1rem;
+  border-radius: 8px;
+}
+
+.result-ok {
+  color: light-dark(#17603a, #8fdcae);
+  background: light-dark(#e8f5ec, #16281e);
+}
+
+.result-error {
+  color: light-dark(#a12622, #ffaaa5);
+  background: light-dark(#fcebea, #2d1a19);
+}
+
 button:disabled {
   opacity: 0.4;
   cursor: not-allowed;
