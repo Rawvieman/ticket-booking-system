@@ -11,7 +11,7 @@ CREATE TABLE bookings (
   id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id         text NOT NULL,
   idempotency_key text NOT NULL,
-  status          text NOT NULL CHECK (status IN ('confirmed', 'failed')),
+  status          text NOT NULL CHECK (status IN ('pending', 'confirmed', 'failed')),
   total_cents     integer NOT NULL CHECK (total_cents >= 0),
   created_at      timestamptz NOT NULL DEFAULT now(),
   UNIQUE (user_id, idempotency_key)
