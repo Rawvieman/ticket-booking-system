@@ -5,6 +5,7 @@
     "server"
   ],
   "scripts": {
+    "dev:client": "npm run dev -w client",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
