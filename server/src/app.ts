@@ -1,9 +1,12 @@
 import express, { NextFunction, Request, Response } from "express";
+import cors from "cors";
 import { HttpError } from "./http-error";
 import { ticketsRouter } from "./routes/tickets";
 import { bookingsRouter } from "./routes/bookings";
+import { env } from "./env";
 
 export const app = express();
+app.use(cors({ origin: env.CLIENT_ORIGIN }));
 app.use(express.json());
 
 app.use("/api/tickets", ticketsRouter);
