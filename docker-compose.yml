@@ -7,3 +7,6 @@ services:
       POSTGRES_DB: tickets
     ports:
       - "5432:5432"
+    volumes:
+      # Runs once, when the database is first created.
+      - ./server/db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
