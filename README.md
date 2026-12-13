@@ -8,6 +8,7 @@ A concert ticket booking app: view the tickets left in each tier, pick quantitie
 - `server/src/` is the Express API.
 - `server/db/schema.sql` has the tables and seed data, loaded when the database is first created.
 - `server/test/` has the concurrency and idempotency tests.
+- `server/scripts/benchmark.ts` measures booking response times.
 
 ## Getting started
 
@@ -37,6 +38,14 @@ npm test
 ```
 
 The tests need the database running, and they use the same database as the app. **They delete all bookings**, before and after the run.
+
+### Running the benchmark
+
+```sh
+npm run bench
+```
+
+This makes 1,000 bookings, 50 at a time, and prints the response-time percentiles. Like the tests, it uses the app's database and **deletes all bookings**.
 
 ### Resetting the data
 
@@ -278,7 +287,7 @@ The tests use Node's built-in test runner, so there is no test framework to inst
 
 The test files run one after another, not in parallel, because they share one database and one port.
 
-Some things are not covered. The React client has no automated tests and was checked by hand in the browser. There is no load test, so nothing here measures response times. The tests also run against the development database, not a separate one, which is why they delete all bookings.
+Some things are not covered. The React client has no automated tests and was checked by hand in the browser. The benchmark measures response times on one local machine only, and there is no load test of a production-like setup. The tests also run against the development database, not a separate one, which is why they delete all bookings.
 
 ## Design decisions and trade-offs
 
@@ -331,3 +340,56 @@ The client calls the API by its full address, and the API allows that one origin
 ### One concert
 
 There is no events table. The tiers and tickets belong to a single concert. Supporting several would mean adding an event id to tiers and tickets and to the availability and booking queries. The locking would not change.
+
+## Scaling to production
+
+The app in this repository is one API process and one database on one machine. Nothing in this section is built. It describes how the same design would be run to meet the three targets in the assignment, and what would have to be added.
+
+Three properties of the current design make this possible. The API keeps nothing in memory between requests, so more servers can be added freely. The guarantees against double-booking live in the database, so they hold however many servers there are. And every booking can be retried safely with its idempotency key, which turns most failures into a short delay for the user.
+
+### Availability: 99.99%
+
+Four nines allows about 52 minutes of downtime a year, or roughly 4 minutes a month. That is too little time for a person to notice a failure and repair it, so every recovery has to be automatic.
+
+The API servers would run as several copies spread over at least three availability zones, behind a load balancer that stops sending traffic to a copy that fails its health check. Losing a server or a whole zone then removes capacity but not the service. Two small things are missing for this today: a health endpoint, and a clean shutdown that lets requests in progress finish during a deploy.
+
+The database is the single point of failure and needs the most care. It would run as a primary with a standby in another zone, using synchronous replication, so that a booking the customer was told is confirmed is never lost when the standby takes over. A managed Postgres service provides this with automatic failover. A failover still takes some tens of seconds, and bookings fail during it. This is where idempotency pays off: the client retries with the same key and cannot book twice, whichever database ends up answering.
+
+For the loss of an entire region, a second region would hold a replica that can be promoted. Bookings would still be written in one region at a time. Ticket stock needs a single source of truth, and letting two regions sell the same tickets independently would bring double-booking back.
+
+The client's files would be served from a CDN, so the page loads even when the API is having trouble. The availability list can be served from a cache for a short time if the database is unreachable. Booking cannot, and should fail clearly so the user can try again.
+
+### Scale: 1,000,000 daily users, 50,000 at once
+
+A million users a day is not the hard number. Spread over a day it is a few dozen requests a second. The hard number is the peak: 50,000 people on the page at the moment a concert goes on sale.
+
+Most of them are looking, not buying. If each one refreshes availability every five seconds, that is 10,000 requests a second to an endpoint that currently counts ticket rows on every call. The answer is to cache the result for about a second in Redis, so the database runs that query once a second however many people are watching. A count that is a second old does no harm, because the booking itself is always checked against the database.
+
+Bookings are limited by database connections. Each API process has a pool of 10, and a booking holds one for the length of its transaction. Because the transaction is a few short statements, one connection can serve many bookings a second, and a connection pooler such as PgBouncer in front of Postgres lets many API servers share a few hundred real connections.
+
+That is enough for normal traffic but not for the first seconds of a sale, when tens of thousands of booking requests arrive for a few thousand tickets. A waiting room in front of the API would let users through at a rate the database can serve, with a rate limit per user behind it. Once a tier is sold out, that fact can be cached too, so the requests that are certain to fail never reach the database.
+
+The locking design helps here. Buyers skip each other's locked tickets and do not queue, and the index the lock query uses contains only unsold tickets, so it gets smaller as the sale goes on. Different concerts share no rows at all, so the data could later be split by event across databases without changing the booking logic.
+
+### Performance: booking p95 under 500 ms
+
+Today a booking is one request and one transaction of about eight small statements, each using an index.
+
+`npm run bench` measures it by making 1,000 bookings, 50 at a time. On my machine (an Apple M4 laptop) the results were:
+
+- p50: 13 ms
+- p95: 20 ms
+- p99: 23 ms
+- about 2,500 bookings a second
+
+These numbers come from a local setup that is far from what production would look like. The benchmark, the API and the database all ran on the same machine, with no network between them. There was one API process, a database holding 130 tickets, and a simulated payment that takes no time. So the numbers show only that the booking code itself is fast and uses a small part of the 500 ms budget. They do not show that a production system would meet the target.
+
+In production, three things would push the slowest 5% of requests past the target.
+
+The first is the payment. A real provider takes one to three seconds, and the current design waits for it inside the transaction. Production would split the booking in two, as mentioned under the first design decision. One request reserves the tickets by marking them as held for a few minutes and commits straight away. This is the request the 500 ms target applies to. The customer then pays, and a second request confirms the booking. A ticket whose hold has run out counts as available again, so an abandoned checkout needs no cleanup to stay correct.
+
+The second is waiting for a database connection. When the pool is busy, requests queue, and the queueing time is what shows up in the p95. The pooler and the waiting room keep the pool from filling. A short timeout on getting a connection would make a request fail quickly with a "try again" answer, which the idempotency key makes safe, instead of waiting for seconds.
+
+The third is distance. The assignment says users are spread around the world, and a user far from the database's region can spend 200 to 300 ms on the network alone. Serving the client from a CDN and ending the user's connection at a nearby edge location removes most of the connection setup time. Availability can be answered from a cache in the user's region. The booking still has to travel to the primary region, and it helps that a booking is a single request and not a conversation of several.
+
+Finally, the target has to be measured to be met: response-time percentiles for each endpoint, an alert when the booking p95 gets close to 500 ms, and a load test before a large sale.
