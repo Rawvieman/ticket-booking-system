@@ -4,12 +4,10 @@ A concert ticket booking app: view the tickets left in each tier, pick quantitie
 
 **Stack:** React + TypeScript (Vite) client, Node.js + TypeScript (Express) API, PostgreSQL.
 
-| Path | Contents |
-| --- | --- |
-| `client/` | React app: the availability list and the booking form |
-| `server/src/` | Express API |
-| `server/db/schema.sql` | Tables and seed data, loaded when the database is first created |
-| `server/test/` | Concurrency and idempotency tests |
+- `client/` is the React app: the availability list and the booking form.
+- `server/src/` is the Express API.
+- `server/db/schema.sql` has the tables and seed data, loaded when the database is first created.
+- `server/test/` has the concurrency and idempotency tests.
 
 ## Getting started
 
@@ -75,9 +73,7 @@ Books tickets from one or more tiers. The booking is all-or-nothing: if any tier
 
 **Header**
 
-| Header | Required | Value |
-| --- | --- | --- |
-| `Idempotency-Key` | yes | A UUID chosen by the client for this booking attempt. Sending the same key again returns the result of the first request instead of booking again. |
+`Idempotency-Key` is required. It is a UUID chosen by the client for this booking attempt. Sending the same key again returns the result of the first request instead of booking again.
 
 **Body**
 
@@ -153,11 +149,9 @@ The request then compares the number of rows it got with the number it asked for
 
 ### Two buyers, one ticket left
 
-| | Buyer A | Buyer B |
-| --- | --- | --- |
-| 1 | Starts a transaction and locks ticket 10, the last VIP ticket. | |
-| 2 | | Starts a transaction and runs the same query. Ticket 10 is locked, so it is skipped. The query returns 0 rows where 1 was wanted. The transaction rolls back and B gets `409`. |
-| 3 | Payment succeeds. Ticket 10 is assigned to A's booking and the transaction commits. | |
+1. Buyer A starts a transaction and locks ticket 10, the last VIP ticket.
+2. Buyer B starts a transaction and runs the same query. Ticket 10 is locked, so it is skipped. The query returns 0 rows where 1 was wanted, the transaction rolls back, and B gets `409`.
+3. A's payment succeeds. Ticket 10 is assigned to A's booking and the transaction commits.
 
 This is the usual case: A is still booking when B arrives, and A's lock protects the ticket.
 
@@ -178,12 +172,7 @@ Put together, this sequence is possible:
 
 **Postgres re-checks a row before returning it.** When a `FOR UPDATE` query locks a row, Postgres checks whether a newer committed version of that row exists. If one does, it applies the `WHERE` condition again to the newer version. The current version of ticket 10 has a `booking_id`, so it fails `booking_id IS NULL`. B's query leaves it out and carries on to the next ticket, or returns nothing if there is none.
 
-So every timing is covered:
-
-| When B reaches the ticket, A is | What protects the ticket |
-| --- | --- |
-| still booking it | A's lock: B skips the row |
-| already committed | The re-check: B reads the current version and drops the row |
+So every timing is covered. If A is still booking the ticket when B reaches it, A's lock makes B skip the row. If A has already committed, the re-check makes B read the current version and drop the row.
 
 This is how Postgres behaves at its default isolation level, Read Committed, which the app uses.
 
@@ -209,3 +198,64 @@ Bookings also cannot deadlock each other: a booking never waits for another book
 ### Proof
 
 The tests in `server/test/` run these races against the real database: 50 concurrent buyers for 10 VIP tickets, 20 buyers for 3 Front Row tickets each, and a mixed-tier booking where one tier is sold out. With `FOR UPDATE SKIP LOCKED` removed from the query, the first test fails: in a trial run, 46 of the 50 buyers were told they had booked one of the 10 tickets.
+
+## Idempotency and retries
+
+A client cannot always tell whether its booking went through. The response can be lost on a bad connection, the request can time out, or the user can press the button twice. If the client simply sends the request again, the customer could be booked and charged twice.
+
+To make a repeat safe, every booking request carries an `Idempotency-Key` header: a UUID that identifies one booking attempt. The server does the work for a key once, and answers any repeat of that key with the result of the first request.
+
+### How the server uses the key
+
+The `bookings` table has a unique constraint on `(user_id, idempotency_key)`. Before the booking transaction locks any tickets, it claims the key by inserting the booking row:
+
+```sql
+INSERT INTO bookings (user_id, idempotency_key, status, total_cents)
+VALUES ($1, $2, 'pending', $3)
+ON CONFLICT (user_id, idempotency_key) DO NOTHING
+RETURNING id
+```
+
+- **A row comes back.** The key is new, and the booking continues.
+- **No row comes back.** The key has been used. The server reads the booking stored under it and returns that result. It does not lock tickets or take payment.
+- **Two requests with the same key arrive together.** The second `INSERT` waits until the first transaction commits or rolls back. Both can never reach the payment step.
+
+The uniqueness is enforced by the database, so it holds with any number of API servers. The key is scoped to the user: the same UUID sent by two different users is two separate attempts.
+
+### What a repeated key returns
+
+It depends on how the first request ended.
+
+- If it was confirmed, the repeat gets `200` with the original booking.
+- If the payment failed, the repeat gets `402` again. The payment is not tried a second time.
+- If it was sold out (`409`) or invalid (`400`), the repeat is a fresh attempt. Nothing was saved for the key, so there is nothing to repeat.
+- If it is still running, the repeat waits for it to finish and then gets one of the answers above.
+
+A failed payment is remembered on purpose. It is a final answer for that key, so a delayed duplicate of the request cannot succeed after the customer has been told the payment failed. To try again, the client sends a new key.
+
+### The request body is not compared
+
+A repeated key returns the original booking **even if the second request has a different body**. The server stores the key and its result, not the request that came with it.
+
+This is the simpler of two options. The stricter one is to store a hash of the request body next to the key and reject a repeat whose body differs, for example with `422`. That catches a client bug where one key is reused for two different orders. I chose the simpler behaviour because the client creates a new key for every attempt, and because the response always describes the booking that actually exists, so the client is never told something untrue.
+
+### How the client chooses keys
+
+The form creates a key when the user presses **Book tickets**. What happens to the key next depends on the answer.
+
+After a definite answer (confirmed, sold out, payment failed or invalid), the key is discarded. The next booking is a new attempt with a new key.
+
+After no answer, or a server error, the key is kept. Whether the booking exists is unknown, so pressing **Book tickets** again sends the same key. If the first request did go through, the user gets that booking back and is not charged twice.
+
+The button is also disabled while a request is in flight, which stops an ordinary double click before it is sent. The key covers the cases the button cannot, such as a lost response.
+
+One consequence follows from the two rules together. Suppose a request ends with no answer, the user changes the selection, and then books again. If the first request had in fact succeeded, the user receives that original booking, not the new selection. The confirmation message shows what the server booked, so it stays accurate, and the user can then make a second booking for anything else.
+
+### Limits
+
+- **Keys are kept forever.** A production system would expire them, for example after 24 hours, and clean up old rows.
+- **Only the two final outcomes are stored.** A sold-out answer is not remembered, so a repeat of that key can succeed later if tickets have become available.
+
+### Proof
+
+Two tests in `server/test/` cover this. One sends the same key 10 times at once and checks that exactly one booking exists. The other makes a payment fail, repeats the key with a request that would succeed, and checks that the answer is `402` both times and that no ticket was taken.
