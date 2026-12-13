@@ -259,3 +259,23 @@ One consequence follows from the two rules together. Suppose a request ends with
 ### Proof
 
 Two tests in `server/test/` cover this. One sends the same key 10 times at once and checks that exactly one booking exists. The other makes a payment fail, repeats the key with a request that would succeed, and checks that the answer is `402` both times and that no ticket was taken.
+
+## Testing
+
+```sh
+npm test
+```
+
+There are five tests, all in `server/test/`. They are integration tests: each one starts the real Express app, sends HTTP requests to it, and then checks the rows in the real Postgres database. Nothing is mocked. What is being tested is the database's locking and its unique constraint, and a mocked database would only show that the mock works.
+
+The tests use Node's built-in test runner, so there is no test framework to install. Every test starts from the same state, with all tickets available and no bookings.
+
+1. `booking.test.ts` sends 50 buyers at the same moment for the 10 VIP tickets. Exactly 10 must get `201` and the other 40 `409`, and the database must show 10 tickets booked by 10 different bookings.
+2. `quantity.test.ts` sends 20 buyers at the same moment for 3 Front Row tickets each, when only 20 exist. Every confirmed booking must hold exactly 3 tickets, and the number of `201` answers must equal the number of bookings that hold tickets.
+3. `multi-tier.test.ts` sells out VIP, then asks for one General Admission ticket and one VIP ticket in a single request. The answer must be `409`, with no General Admission ticket taken and no booking row left behind.
+4. `idempotency.test.ts` sends one request 10 times at the same moment with the same key. All 10 answers must carry the same booking id, and the database must hold one booking and one booked ticket.
+5. `failure.test.ts` makes a payment fail, then repeats the same key with a request that would otherwise succeed. Both answers must be `402`, the booking must be stored as `failed`, and no ticket may be taken.
+
+The test files run one after another, not in parallel, because they share one database and one port.
+
+Some things are not covered. The React client has no automated tests and was checked by hand in the browser. There is no load test, so nothing here measures response times. The tests also run against the development database, not a separate one, which is why they delete all bookings.
