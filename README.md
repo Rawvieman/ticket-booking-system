@@ -279,3 +279,55 @@ The tests use Node's built-in test runner, so there is no test framework to inst
 The test files run one after another, not in parallel, because they share one database and one port.
 
 Some things are not covered. The React client has no automated tests and was checked by hand in the browser. There is no load test, so nothing here measures response times. The tests also run against the development database, not a separate one, which is why they delete all bookings.
+
+## Design decisions and trade-offs
+
+The assignment is open-ended, so this section lists the choices I made, what I considered instead, and what each choice costs.
+
+### One request does the whole booking
+
+Locking the tickets, taking the payment and confirming the booking all happen in one request and one database transaction. With a simulated payment this is the simplest design that is correct. Either everything commits or nothing does, and there is no half-finished state to clean up.
+
+The alternative is to reserve the tickets in one request and confirm them in a second request once the payment is done. I did not build that because, with a payment that takes no time, it adds a second endpoint, an expiry time and an extra booking state without changing the outcome. The cost of the simple version is that the row locks and a database connection are held while the payment runs. That is harmless here and would matter with a real payment provider.
+
+### Row locks instead of optimistic updates
+
+The other way to prevent double-booking is to skip the lock, attempt the update, and check whether it worked: `UPDATE tickets SET booking_id = ... WHERE id = ... AND booking_id IS NULL`, then try a different ticket if no row changed. This is called optimistic locking, and it works well when conflicts are rare.
+
+Ticket sales are the opposite. When a concert goes on sale, every buyer aims at the same lowest-numbered tickets, most of those updates fail, and the retries add load at the worst moment. With `SKIP LOCKED`, each buyer gets different tickets on the first try.
+
+The cost is the one described under "What this costs" above: a buyer can be told a tier is sold out while its last tickets are locked by a booking that then fails.
+
+### One row per ticket instead of a counter
+
+The simplest correct design has no ticket rows at all, only a number per tier: `UPDATE tiers SET remaining = remaining - 2 WHERE code = 'VIP' AND remaining >= 2`. I did not use it for two reasons. The assignment talks about two users booking "the same ticket", which means tickets are individual things, and a booking should be able to say which ones it holds. Seat numbers would be a natural next column. The second reason is throughput: with a counter, every booking for a tier updates the same row, so they queue one behind another.
+
+Rows cost more than a counter. The availability endpoint has to count them on every request, which is fine for 130 tickets and would need caching for a stadium.
+
+### Plain SQL and Express
+
+I used the `pg` driver with hand-written SQL, not an ORM. The two statements this project depends on are `SELECT ... FOR UPDATE SKIP LOCKED` and `INSERT ... ON CONFLICT DO NOTHING`. An ORM would need its raw-query escape hatch for both, and I wanted a reviewer to see exactly what is sent to the database.
+
+What I gave up is generated types and migrations. Query results are typed by hand, and the schema is a single `schema.sql` that runs when the database is first created, so changing it means recreating the database. A real project would use a migration tool.
+
+For the same reason I chose Express over NestJS. The API has two endpoints, and a larger framework would add more structure than it has code.
+
+### The total is stored on the booking
+
+The server works out the total from the prices in the database and stores it on the booking, in whole cents. The total the form shows is for display only and is never sent. Storing it means a later price change does not rewrite what past customers paid. Cents as integers avoid floating-point rounding.
+
+### Users are a plain id
+
+There is no users table and no authentication, as the assignment allows. A user is whatever string the request sends as `userId`, so anyone can book as anyone. Idempotency keys are scoped to that string. With real authentication the id would come from the session, not the request body.
+
+### The quantity limit is per request
+
+A request can ask for at most 10 tickets per tier. Nothing stops the same user from sending a second request, so this is not a limit per customer. A real limit would count the user's existing tickets inside the booking transaction. The number 10 also lives in two places, the server's validation and the form, and they have to be changed together.
+
+### The client and the API are separate origins
+
+The client calls the API by its full address, and the API allows that one origin through CORS. The alternative was to have the Vite dev server proxy `/api` to the API, which needs no CORS at all. I chose separate origins so the two parts can be deployed independently, with the client's files on a CDN. The cost is one more setting to get right: if the client runs on a different port than the API expects, its requests are blocked.
+
+### One concert
+
+There is no events table. The tiers and tickets belong to a single concert. Supporting several would mean adding an event id to tiers and tickets and to the availability and booking queries. The locking would not change.
