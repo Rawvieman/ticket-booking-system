@@ -393,3 +393,14 @@ The second is waiting for a database connection. When the pool is busy, requests
 The third is distance. The assignment says users are spread around the world, and a user far from the database's region can spend 200 to 300 ms on the network alone. Serving the client from a CDN and ending the user's connection at a nearby edge location removes most of the connection setup time. Availability can be answered from a cache in the user's region. The booking still has to travel to the primary region, and it helps that a booking is a single request and not a conversation of several.
 
 Finally, the target has to be measured to be met: response-time percentiles for each endpoint, an alert when the booking p95 gets close to 500 ms, and a load test before a large sale.
+
+## What I'd do next
+
+In rough order of importance:
+
+- Split the booking into a reserve step and a confirm step, so no lock is held while a real payment runs. With a real provider I would also pass the idempotency key on to it, and add a reconciliation job for the case where the server crashes after the customer is charged but before the booking commits.
+- Add what the API needs to run behind a load balancer: a health endpoint, a clean shutdown that lets requests in progress finish, and response-time metrics for each endpoint.
+- Expire idempotency keys after a day or so, and store a hash of the request body with each key so that a key reused for a different order is rejected.
+- Replace the single `schema.sql` with a migration tool, so the schema can change without recreating the database.
+- Give the tests their own database, and add tests for the React form.
+- Add real users and a ticket limit per customer, then an events table so the app can sell more than one concert.
