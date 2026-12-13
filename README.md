@@ -287,6 +287,8 @@ The tests use Node's built-in test runner, so there is no test framework to inst
 
 The test files run one after another, not in parallel, because they share one database and one port.
 
+A GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every push to `main` and on every pull request. It starts Postgres the same way as the setup steps above, then type-checks the server, lints and builds the client, and runs these tests.
+
 Some things are not covered. The React client has no automated tests and was checked by hand in the browser. The benchmark measures response times on one local machine only, and there is no load test of a production-like setup. The tests also run against the development database, not a separate one, which is why they delete all bookings.
 
 ## Design decisions and trade-offs
